@@ -1,145 +1,132 @@
 """
-Orchestrator Agent – core routing agent that classifies intent and
-delegates to specific tools/agents. This is the single entry point
-called by the UI layer.
+Orchestrator Agent – core routing agent that classifies intent,
+detects target acts, and delegates to the legal agent.
+Single entry point called by the UI layer.
+
+Supports two calling conventions:
+  1. handle(question: str, ...) — simple string-based (used by Streamlit UI)
+  2. handle_query(query: UserQuery) — Pydantic model-based
 """
 
 import logging
 from typing import Optional
 
 from core.data_models import (
-    UserQuery, OrchestratorResponse, Intent, LegalAnswer, WelfareAnswer,
+    UserQuery, OrchestratorResponse, Intent, LegalAnswer,
 )
 from models.nlp_classifier.intent_classifier import classify
-from agents import translation_agent, legal_agent, welfare_agent, guardrail_agent
-from models.llm.comparator import run_dual_models
+from agents.legal_agent import handle as legal_handle
+from rag.retriever import get_loaded_acts
 
 logger = logging.getLogger(__name__)
 
+DISCLAIMER = (
+    "⚠️ **Disclaimer**: This is for informational purposes only and does NOT "
+    "constitute legal advice. Please consult a qualified advocate for specific cases."
+)
 
-def handle(query: UserQuery) -> OrchestratorResponse:
+
+def handle(
+    question: str,
+    act_filter: Optional[str] = None,
+    persona: Optional[str] = None,
+    top_k: int = 5,
+) -> dict:
     """
-    Main entry point for every user query.
+    Simple string-based entry point (used by Streamlit UI).
 
-    Flow
-    ----
-    1. Guardrail check
-    2. Translate to canonical language (if needed)
-    3. Classify intent
-    4. Route to legal / welfare / both
-    5. Optionally run multi-LLM comparison
-    6. Translate answer back to user language
-    7. Return structured OrchestratorResponse
+    Parameters
+    ----------
+    question : str
+        Raw user question.
+    act_filter : str or None
+        "BNS", "BNSS", "BSA", "ALL", or None (auto-detect).
+    persona : str or None
+        "citizen" or "junior_lawyer".
+    top_k : int
+        Number of chunks to retrieve.
+
+    Returns
+    -------
+    dict with keys: question, answer, results, detected_acts, persona,
+                    disclaimer, citations, confidence, model_id
     """
+    if persona is None:
+        persona = "citizen"
 
-    # ── 1. Guardrail check ──────────────────────────────────────────────
-    guard_result = guardrail_agent.check(query.text)
-    if not guard_result.safe:
-        return OrchestratorResponse(
-            answer_text=guard_result.message or "Query blocked.",
-            intent=Intent.GENERIC,
-            confidence="high",
-            disclaimer=guardrail_agent.get_disclaimer(),
-            original_lang=query.user_lang,
-        )
+    # Check which indexes are available
+    available = get_loaded_acts()
+    if not available:
+        return {
+            "question": question,
+            "answer": (
+                "❌ No FAISS indexes found. Please build them first.\n\n"
+                "Run: `python build_indexes.py`\n"
+                "Or run notebooks 01-03."
+            ),
+            "results": [],
+            "detected_acts": [],
+            "persona": persona,
+            "disclaimer": DISCLAIMER,
+            "citations": [],
+            "confidence": "low",
+            "model_id": "none",
+        }
 
-    # ── 2. Translation to canonical ─────────────────────────────────────
-    canonical_text = query.text
-    canonical_lang = query.user_lang
-    if query.user_lang not in ("en", "hi"):
-        canonical_text, canonical_lang = translation_agent.handle_to_canonical(
-            query.text, src_lang=query.user_lang
-        )
-    elif query.user_lang == "hi":
-        # Keep Hindi as-is for Param-1/Airavata which support Hindi
-        canonical_text = query.text
-        canonical_lang = "hi"
+    # Determine act filter
+    af = act_filter if act_filter and act_filter != "ALL" else "ALL"
 
-    # ── 3. Intent classification ────────────────────────────────────────
-    intent = classify(canonical_text)
+    # Route to legal agent
+    legal_answer: LegalAnswer = legal_handle(
+        query=question,
+        persona=persona,
+        act_filter=af,
+        canonical_lang="en",
+        top_k=top_k,
+    )
+
+    # Build result dict
+    results = []
+    for c in legal_answer.citations:
+        results.append({
+            "act": c.code or "?",
+            "section_number": c.section_no or "?",
+            "title": c.title or "",
+            "text": c.snippet or "",
+            "score": c.similarity_score or 0,
+        })
+
+    return {
+        "question": question,
+        "answer": legal_answer.answer_text,
+        "results": results,
+        "detected_acts": [af] if af != "ALL" else available,
+        "persona": persona,
+        "disclaimer": DISCLAIMER,
+        "citations": legal_answer.citations,
+        "confidence": legal_answer.confidence,
+        "model_id": legal_answer.model_id,
+    }
+
+
+def handle_query(query: UserQuery) -> OrchestratorResponse:
+    """Pydantic model-based entry point (for advanced use)."""
+    intent = classify(query.text)
     logger.info("Classified intent: %s", intent)
 
-    # ── 4. Route to agents ──────────────────────────────────────────────
-    legal_answer: Optional[LegalAnswer] = None
-    welfare_answer: Optional[WelfareAnswer] = None
-
-    if intent in (Intent.LEGAL, Intent.MIXED):
-        legal_answer = legal_agent.handle(
-            query=canonical_text,
-            persona=query.persona.value,
-            act_filter=query.act_filter.value,
-            canonical_lang=canonical_lang,
-        )
-
-    if intent in (Intent.WELFARE, Intent.MIXED):
-        welfare_answer = welfare_agent.handle(
-            query=canonical_text,
-            user_profile=query.user_profile,
-            canonical_lang=canonical_lang,
-        )
-
-    if intent == Intent.GENERIC:
-        # Fallback: try legal RAG with relaxed filters
-        legal_answer = legal_agent.handle(
-            query=canonical_text,
-            persona=query.persona.value,
-            act_filter="ALL",
-            canonical_lang=canonical_lang,
-        )
-
-    # ── 5. Multi-LLM comparison (optional) ──────────────────────────────
-    comparison = None
-    if query.compare_models and legal_answer:
-        from rag.retriever import search_legal, format_legal_context
-        from rag.prompts import build_legal_prompt
-
-        results = search_legal(canonical_text, act_filter=query.act_filter.value)
-        context = format_legal_context(results)
-        prompt = build_legal_prompt(canonical_text, context, query.persona.value)
-        comparison = run_dual_models(prompt, models=["param1"])
-
-    # ── 6. Assemble response ────────────────────────────────────────────
-    answer_parts = []
-    citations = []
-    schemes = []
-    model_ids = []
-
-    if legal_answer:
-        answer_parts.append(legal_answer.answer_text)
-        citations = legal_answer.citations
-        model_ids.append(legal_answer.model_id)
-
-    if welfare_answer:
-        if answer_parts:
-            answer_parts.append("\n\n---\n**Welfare Schemes & Legal Aid:**\n")
-        answer_parts.append(welfare_answer.answer_text)
-        schemes = welfare_answer.schemes
-        model_ids.append(welfare_answer.model_id)
-
-        if welfare_answer.legal_aid_eligible and welfare_answer.legal_aid_info:
-            answer_parts.append(f"\n\n{welfare_answer.legal_aid_info}")
-
-    answer_text = "\n".join(answer_parts) if answer_parts else "I couldn't find relevant information for your query."
-
-    # ── 7. Translate back to user language ──────────────────────────────
-    if query.user_lang not in ("en", canonical_lang):
-        answer_text = translation_agent.handle_from_canonical(answer_text, query.user_lang)
-
-    # Confidence
-    confidence = "medium"
-    if legal_answer:
-        confidence = legal_answer.confidence
-    elif welfare_answer:
-        confidence = welfare_answer.confidence
+    legal_answer: LegalAnswer = legal_handle(
+        query=query.text,
+        persona=query.persona.value,
+        act_filter=query.act_filter.value,
+        canonical_lang=query.user_lang,
+    )
 
     return OrchestratorResponse(
-        answer_text=answer_text,
+        answer_text=legal_answer.answer_text,
         intent=intent,
-        citations=citations,
-        schemes=schemes,
-        confidence=confidence,
-        model_ids_used=list(set(model_ids)),
-        comparison=comparison,
-        disclaimer=guardrail_agent.get_disclaimer(),
+        citations=legal_answer.citations,
+        confidence=legal_answer.confidence,
+        model_ids_used=[legal_answer.model_id],
+        disclaimer=DISCLAIMER,
         original_lang=query.user_lang,
     )

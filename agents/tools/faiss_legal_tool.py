@@ -6,7 +6,7 @@ stored on DBFS for legal document retrieval.
 import logging
 from typing import Optional
 
-from rag.retriever import search_legal, search_schemes, format_legal_context, format_scheme_context
+from rag.retriever import search_legal, format_legal_context
 
 logger = logging.getLogger(__name__)
 
@@ -30,15 +30,14 @@ def search_legal_docs(
 
 def search_scheme_docs(query: str, top_k: int = 5) -> dict:
     """
-    Tool interface for the orchestrator to call scheme FAISS search.
+    Tool interface for scheme FAISS search (placeholder — scheme index not yet built).
 
     Returns
     -------
     dict with keys: results (list[dict]), context_str (formatted for prompt)
     """
-    results = search_schemes(query, top_k=top_k)
-    context_str = format_scheme_context(results)
-    return {"results": results, "context_str": context_str}
+    logger.warning("Scheme search not yet implemented with per-act indexes")
+    return {"results": [], "context_str": "No scheme index available."}
 
 
 def lookup_ipc_bns_mapping(ipc_section: str, mapping_data: list[dict]) -> list[dict]:

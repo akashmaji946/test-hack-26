@@ -1,43 +1,34 @@
-# Python 3.12
-# conda create --name nb python=3.12
-# conda activate nb
+# Python 3.10+
 # pip install -r requirements.txt
 
-# Core framework
+# ── Core (required) ────────────────────────────────────
 streamlit>=1.30.0
 pydantic>=2.5.0
-
-# LLM inference (CPU, quantized GGUF)
-llama-cpp-python>=0.2.50
-
-# Vector search
-faiss-cpu>=1.7.4
-
-# Embeddings
-sentence-transformers>=2.2.2
-
-# Translation (IndicTrans2 via CTranslate2)
-ctranslate2>=4.0.0
-sentencepiece>=0.1.99
-transformers>=4.36.0
-
-# MLflow & evaluation
-mlflow[databricks]>=2.12.0
-ragas>=0.1.7
-
-# Databricks connectivity
-databricks-sdk>=0.20.0
-databricks-connect>=14.0.0
-
-# Data processing
-pyspark>=3.5.0
-pandas>=2.1.0
+python-dotenv>=1.0.0
 numpy>=1.24.0
 
-# NLP utilities
-tiktoken>=0.5.0
-langdetect>=1.0.9
+# ── Delta Lake (medallion architecture) ──────────────
+deltalake>=0.17.0              # local Delta read/write (no Spark needed)
+pyarrow>=14.0.0                # columnar data format
 
-# Misc
-python-dotenv>=1.0.0
-PyYAML>=6.0
+# ── Vector DB (pick one or both) ───────────────────────
+chromadb>=0.4.0                # persistent local + remote client
+faiss-cpu>=1.7.4               # lightweight alternative (flat files)
+
+# ── OpenAI (embeddings + LLM) ────────────────────────
+openai>=1.0.0
+
+# ── Local embeddings (optional, for EMBEDDING_PROVIDER=huggingface) ──
+# sentence-transformers>=2.2.2   # uncomment if using local HF embeddings
+
+# ── Scraper (for downloading act data) ───────────────
+beautifulsoup4>=4.12.0
+requests>=2.31.0
+
+# ── LLM: Local GGUF on CPU (optional) ───────────────
+# llama-cpp-python>=0.2.50
+
+# ── Databricks (optional, for cloud deployment) ─────
+# databricks-sdk>=0.20.0
+# databricks-vectorsearch>=0.40   # for VECTOR_DB=databricks_vs
+# mlflow>=2.12.0

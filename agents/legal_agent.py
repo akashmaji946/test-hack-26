@@ -57,6 +57,7 @@ def handle(
     canonical_lang: str = "en",
     compare_models: bool = False,
     model_id: Optional[str] = None,
+    top_k: int = 5,
 ) -> LegalAnswer:
     """
     Main entry point for the Legal Agent.
@@ -103,6 +104,7 @@ def handle(
         act_filter=act_filter,
         canonical_lang=canonical_lang,
         model_id=model_id,
+        top_k=top_k,
     )
 
     # Attach IPC→BNS mapping if found

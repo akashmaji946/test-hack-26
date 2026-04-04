@@ -8,17 +8,40 @@ command:
   - "0.0.0.0"
 
 env:
+  # Runtime environment
+  - name: NYAYA_ENV
+    value: "databricks"
+
+  # Databricks auth (auto-injected by Databricks Apps)
   - name: DATABRICKS_HOST
     valueFrom: "DATABRICKS_HOST"
   - name: DATABRICKS_TOKEN
     valueFrom: "DATABRICKS_TOKEN"
+
+  # Vector DB — use Databricks Vector Search
+  - name: VECTOR_DB
+    value: "databricks_vs"
+  - name: VS_ENDPOINT_NAME
+    value: "nyaya_vs_endpoint"
+  - name: VS_INDEX_NAME
+    value: "main.nyaya.gold_vs_index"
+  - name: VS_SOURCE_TABLE
+    value: "main.nyaya.gold_law_embeddings"
+
+  # OpenAI (store as Databricks Secret, reference here)
+  - name: OPENAI_API_KEY
+    valueFrom: "OPENAI_API_KEY"
+  - name: OPENAI_MODEL
+    value: "gpt-4o-mini"
+  - name: EMBEDDING_PROVIDER
+    value: "openai"
+  - name: OPENAI_EMBEDDING_MODEL
+    value: "text-embedding-3-small"
+
+  # LLM
+  - name: LLM_PROVIDER
+    value: "openai"
+
+  # MLflow
   - name: MLFLOW_TRACKING_URI
     value: "databricks"
-  - name: PARAM1_MODEL_PATH
-    valueFrom: "PARAM1_MODEL_PATH"
-  - name: INDICTRANS2_MODEL_PATH
-    valueFrom: "INDICTRANS2_MODEL_PATH"
-  - name: FAISS_LEGAL_INDEX_PATH
-    valueFrom: "FAISS_LEGAL_INDEX_PATH"
-  - name: FAISS_SCHEME_INDEX_PATH
-    valueFrom: "FAISS_SCHEME_INDEX_PATH"

@@ -1,196 +1,199 @@
 """
-FAISS-based retriever for legal and scheme documents.
-Supports act-specific filtering and IPC→BNS pre-seeded retrieval.
+Retriever layer — smart query parsing + vector DB search.
+
+Key features:
+  - Extracts section numbers from the query (e.g. "section 300" → 300)
+  - Auto-detects act names from the query (e.g. "bns" → BNS filter)
+  - Combines exact metadata lookup with semantic search for best results
+  - Deduplicates and ranks by score
+
+Backends (set VECTOR_DB in .env):
+  chroma_local  – ChromaDB persistent on disk (default)
+  chroma_remote – ChromaDB client→server over HTTP
+  faiss         – FAISS flat files (no server needed)
 """
 
+import re
 import logging
-import pickle
-from pathlib import Path
 from typing import Optional
 
-import numpy as np
-
-from core.config import FAISS_LEGAL_INDEX_PATH, FAISS_SCHEME_INDEX_PATH, TOP_K_RETRIEVAL
-from models.embeddings.embedder import embed_query
+from core.config import ACTS, TOP_K_RETRIEVAL, VECTOR_DB
+from models.embeddings.embedder import embed_texts, embed_query
+from rag.vector_db import (
+    upsert_act, search_act, search_acts, get_section,
+    get_available_acts, get_db_info,
+    # FAISS-specific (still exposed for notebooks that call them directly)
+    faiss_build, faiss_save, faiss_load, faiss_search, faiss_exists,
+)
 
 logger = logging.getLogger(__name__)
 
-_legal_index = None
-_scheme_index = None
-_legal_metadata = None
-_scheme_metadata = None
+# Pattern to extract section numbers from queries
+_SECTION_RE = re.compile(
+    r'(?:section|sec\.?|§)\s*(\d+[a-zA-Z]?)'   # "section 300", "sec 300", "§300"
+    r'|'
+    r'\b(\d{1,4})\s*(?:of|in|under)\b',          # "300 of BNS"
+    re.IGNORECASE,
+)
+
+# Act name patterns for auto-detection
+_ACT_PATTERNS = {
+    "BNS": re.compile(r'\b(?:bns|bharatiya\s*nyaya\s*sanhita|nyaya\s*sanhita)\b', re.IGNORECASE),
+    "BNSS": re.compile(r'\b(?:bnss|bharatiya\s*nagarik\s*suraksha|nagarik\s*suraksha)\b', re.IGNORECASE),
+    "BSA": re.compile(r'\b(?:bsa|bharatiya\s*sakshya|sakshya\s*adhiniyam)\b', re.IGNORECASE),
+}
 
 
-def _load_faiss():
-    """Import faiss; raise helpful error if missing."""
-    try:
-        import faiss
-        return faiss
-    except ImportError as exc:
-        raise ImportError("faiss-cpu is required. pip install faiss-cpu") from exc
+def _extract_section_numbers(query: str) -> list[str]:
+    """Extract all section numbers mentioned in the query."""
+    nums = set()
+    for m in _SECTION_RE.finditer(query):
+        num = m.group(1) or m.group(2)
+        if num:
+            nums.add(num)
+    # Also check for bare numbers in context like "bns 300"
+    bare = re.findall(r'\b(?:bns|bnss|bsa)\s+(\d+)\b', query, re.IGNORECASE)
+    nums.update(bare)
+    return list(nums)
 
 
-def load_legal_index():
-    """Load the legal FAISS index + metadata from disk."""
-    global _legal_index, _legal_metadata
-    if _legal_index is not None:
-        return _legal_index, _legal_metadata
-
-    faiss = _load_faiss()
-    index_path = Path(FAISS_LEGAL_INDEX_PATH)
-    meta_path = index_path.with_suffix(".meta.pkl")
-
-    if not index_path.exists():
-        logger.warning("Legal FAISS index not found at %s", index_path)
-        return None, None
-
-    _legal_index = faiss.read_index(str(index_path))
-    if meta_path.exists():
-        with open(meta_path, "rb") as f:
-            _legal_metadata = pickle.load(f)
-    else:
-        _legal_metadata = []
-    logger.info("Legal index loaded: %d vectors", _legal_index.ntotal)
-    return _legal_index, _legal_metadata
+def _detect_acts(query: str) -> list[str]:
+    """Auto-detect which act(s) the query is about."""
+    detected = []
+    for code, pattern in _ACT_PATTERNS.items():
+        if pattern.search(query):
+            detected.append(code)
+    return detected
 
 
-def load_scheme_index():
-    """Load the scheme FAISS index + metadata from disk."""
-    global _scheme_index, _scheme_metadata
-    if _scheme_index is not None:
-        return _scheme_index, _scheme_metadata
+# ---------------------------------------------------------------------------
+# Build & save
+# ---------------------------------------------------------------------------
 
-    faiss = _load_faiss()
-    index_path = Path(FAISS_SCHEME_INDEX_PATH)
-    meta_path = index_path.with_suffix(".meta.pkl")
-
-    if not index_path.exists():
-        logger.warning("Scheme FAISS index not found at %s", index_path)
-        return None, None
-
-    _scheme_index = faiss.read_index(str(index_path))
-    if meta_path.exists():
-        with open(meta_path, "rb") as f:
-            _scheme_metadata = pickle.load(f)
-    else:
-        _scheme_metadata = []
-    logger.info("Scheme index loaded: %d vectors", _scheme_index.ntotal)
-    return _scheme_index, _scheme_metadata
-
-
-def search_legal(
-    query: str,
-    top_k: int = TOP_K_RETRIEVAL,
-    act_filter: Optional[str] = None,
-) -> list[dict]:
+def build_index(chunks: list[dict], act_code: str):
     """
-    Search the legal FAISS index.
+    Embed chunks and upsert into the configured vector DB.
 
     Parameters
     ----------
-    query : str
-        The user query (in canonical language).
-    top_k : int
-        Number of results to return.
-    act_filter : str or None
-        If set (e.g., "BNS"), only return chunks matching that act code.
-
-    Returns
-    -------
-    list[dict]  Each dict has keys: chunk_id, code, section_no, text, score
+    chunks : list[dict]  — each must have 'text' key
+    act_code : str       — BNS, BNSS, BSA
     """
-    index, metadata = load_legal_index()
-    if index is None:
-        logger.warning("Legal index not available, returning empty results")
+    texts = [c["text"] for c in chunks]
+    logger.info("Embedding %d chunks for %s...", len(texts), act_code)
+    embeddings = embed_texts(texts, show_progress=True)
+
+    upsert_act(act_code, chunks, embeddings)
+    logger.info("Indexed %d chunks for %s (backend=%s)", len(chunks), act_code, VECTOR_DB)
+    return embeddings
+
+
+def save_index(act_code: str):
+    """
+    Explicit save — only needed for FAISS backend.
+    ChromaDB persists automatically.
+    """
+    if VECTOR_DB == "faiss":
+        faiss_save(act_code)
+    else:
+        logger.debug("save_index is a no-op for %s backend (auto-persisted)", VECTOR_DB)
+
+
+# ---------------------------------------------------------------------------
+# Query
+# ---------------------------------------------------------------------------
+
+def get_loaded_acts() -> list[str]:
+    """Return act codes that have vectors in the configured DB."""
+    return get_available_acts()
+
+
+def search(act_code: str, query: str, top_k: int = TOP_K_RETRIEVAL) -> list[dict]:
+    """Search a single act. Returns list of dicts with 'score'."""
+    q_vec = embed_query(query)
+    return search_act(act_code, q_vec, top_k)
+
+
+def search_multiple(act_codes: list[str], query: str, top_k: int = TOP_K_RETRIEVAL) -> list[dict]:
+    """Search multiple acts and return merged top-k."""
+    q_vec = embed_query(query)
+    return search_acts(act_codes, q_vec, top_k)
+
+
+def _dedupe(results: list[dict]) -> list[dict]:
+    """Remove duplicate chunks by chunk_id, keeping highest score."""
+    seen = {}
+    for r in results:
+        cid = r.get("chunk_id", id(r))
+        if cid not in seen or r.get("score", 0) > seen[cid].get("score", 0):
+            seen[cid] = r
+    return list(seen.values())
+
+
+def search_legal(query: str, top_k: int = TOP_K_RETRIEVAL, act_filter: Optional[str] = None) -> list[dict]:
+    """
+    Smart legal search — combines section lookup + semantic search.
+
+    1. Extract section numbers from query → exact metadata lookup
+    2. Auto-detect act from query if no filter set
+    3. Semantic vector search
+    4. Merge, dedupe, rank by score
+    """
+    available = get_loaded_acts()
+    if not available:
+        logger.warning("No indexes available in %s", VECTOR_DB)
         return []
 
-    query_vec = embed_query(query)
-    # Search more if filtering, to compensate for filtered-out results
-    search_k = top_k * 5 if act_filter else top_k
-    distances, indices = index.search(query_vec, search_k)
+    # Auto-detect act from query if no explicit filter
+    if not act_filter or act_filter == "ALL":
+        detected = _detect_acts(query)
+        if detected:
+            act_filter = detected[0] if len(detected) == 1 else None
+            logger.info("Auto-detected act(s) from query: %s → filter=%s", detected, act_filter)
 
-    results = []
-    for dist, idx in zip(distances[0], indices[0]):
-        if idx < 0 or idx >= len(metadata):
-            continue
-        meta = metadata[idx]
-        if act_filter and act_filter != "ALL" and meta.get("code") != act_filter:
-            continue
-        results.append({
-            "chunk_id": meta.get("chunk_id", idx),
-            "code": meta.get("code", ""),
-            "section_no": meta.get("section_no", ""),
-            "title": meta.get("title", ""),
-            "text": meta.get("text", ""),
-            "score": float(dist),
-        })
-        if len(results) >= top_k:
-            break
+    # Determine which acts to search
+    if act_filter and act_filter != "ALL" and act_filter in available:
+        target_acts = [act_filter]
+    else:
+        target_acts = available
 
-    return results
+    all_results = []
 
+    # Step 1: Extract section numbers and do exact metadata lookup
+    section_nums = _extract_section_numbers(query)
+    if section_nums:
+        logger.info("Extracted section number(s) from query: %s", section_nums)
+        for sec_num in section_nums:
+            for act_code in target_acts:
+                exact = get_section(act_code, sec_num)
+                if exact:
+                    logger.info("Exact match: %s section %s → %d chunks", act_code, sec_num, len(exact))
+                    all_results.extend(exact)
 
-def search_schemes(query: str, top_k: int = TOP_K_RETRIEVAL) -> list[dict]:
-    """
-    Search the scheme FAISS index.
+    # Step 2: Semantic search
+    semantic = search_multiple(target_acts, query, top_k=top_k)
+    all_results.extend(semantic)
 
-    Returns
-    -------
-    list[dict]  Each dict has keys: scheme_id, name, description, eligibility, score
-    """
-    index, metadata = load_scheme_index()
-    if index is None:
-        logger.warning("Scheme index not available, returning empty results")
-        return []
-
-    query_vec = embed_query(query)
-    distances, indices = index.search(query_vec, top_k)
-
-    results = []
-    for dist, idx in zip(distances[0], indices[0]):
-        if idx < 0 or idx >= len(metadata):
-            continue
-        meta = metadata[idx]
-        results.append({
-            "scheme_id": meta.get("scheme_id", idx),
-            "name": meta.get("name", ""),
-            "description": meta.get("description", ""),
-            "eligibility": meta.get("eligibility_text", ""),
-            "benefits": meta.get("benefits_text", ""),
-            "apply_url": meta.get("apply_url", ""),
-            "score": float(dist),
-        })
-
-    return results
+    # Step 3: Deduplicate and sort by score
+    all_results = _dedupe(all_results)
+    all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
+    return all_results[:top_k]
 
 
 def format_legal_context(results: list[dict]) -> str:
-    """Format retrieved legal chunks into a context string for the prompt."""
+    """Format retrieved chunks into a context string for the prompt."""
     if not results:
         return "No relevant legal sections found."
-
     parts = []
     for i, r in enumerate(results, 1):
-        parts.append(
-            f"[{i}] {r['code']} Section {r['section_no']}"
-            f"{(' – ' + r['title']) if r.get('title') else ''}\n"
-            f"{r['text']}"
-        )
-    return "\n\n".join(parts)
-
-
-def format_scheme_context(results: list[dict]) -> str:
-    """Format retrieved schemes into a context string for the prompt."""
-    if not results:
-        return "No relevant schemes found."
-
-    parts = []
-    for i, r in enumerate(results, 1):
-        parts.append(
-            f"[{i}] {r['name']}\n"
-            f"Description: {r['description']}\n"
-            f"Eligibility: {r['eligibility']}\n"
-            f"Benefits: {r.get('benefits', 'N/A')}\n"
-            f"Apply: {r.get('apply_url', 'N/A')}"
-        )
+        act = r.get("act", r.get("code", "?"))
+        sec = r.get("section_number", r.get("section_no", "?"))
+        title = r.get("title", "")
+        text = r.get("text", "")
+        score = r.get("score", 0)
+        header = f"[{i}] {act} Section {sec}"
+        if title:
+            header += f" – {title}"
+        header += f"  (relevance: {score:.2f})"
+        parts.append(f"{header}\n{text}")
     return "\n\n".join(parts)
