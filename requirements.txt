@@ -1,0 +1,43 @@
+# Python 3.12
+# conda create --name nb python=3.12
+# conda activate nb
+# pip install -r requirements.txt
+
+# Core framework
+streamlit>=1.30.0
+pydantic>=2.5.0
+
+# LLM inference (CPU, quantized GGUF)
+llama-cpp-python>=0.2.50
+
+# Vector search
+faiss-cpu>=1.7.4
+
+# Embeddings
+sentence-transformers>=2.2.2
+
+# Translation (IndicTrans2 via CTranslate2)
+ctranslate2>=4.0.0
+sentencepiece>=0.1.99
+transformers>=4.36.0
+
+# MLflow & evaluation
+mlflow[databricks]>=2.12.0
+ragas>=0.1.7
+
+# Databricks connectivity
+databricks-sdk>=0.20.0
+databricks-connect>=14.0.0
+
+# Data processing
+pyspark>=3.5.0
+pandas>=2.1.0
+numpy>=1.24.0
+
+# NLP utilities
+tiktoken>=0.5.0
+langdetect>=1.0.9
+
+# Misc
+python-dotenv>=1.0.0
+PyYAML>=6.0

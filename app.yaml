@@ -1,0 +1,24 @@
+command:
+  - "streamlit"
+  - "run"
+  - "app/main.py"
+  - "--server.port"
+  - "8501"
+  - "--server.address"
+  - "0.0.0.0"
+
+env:
+  - name: DATABRICKS_HOST
+    valueFrom: "DATABRICKS_HOST"
+  - name: DATABRICKS_TOKEN
+    valueFrom: "DATABRICKS_TOKEN"
+  - name: MLFLOW_TRACKING_URI
+    value: "databricks"
+  - name: PARAM1_MODEL_PATH
+    valueFrom: "PARAM1_MODEL_PATH"
+  - name: INDICTRANS2_MODEL_PATH
+    valueFrom: "INDICTRANS2_MODEL_PATH"
+  - name: FAISS_LEGAL_INDEX_PATH
+    valueFrom: "FAISS_LEGAL_INDEX_PATH"
+  - name: FAISS_SCHEME_INDEX_PATH
+    valueFrom: "FAISS_SCHEME_INDEX_PATH"
