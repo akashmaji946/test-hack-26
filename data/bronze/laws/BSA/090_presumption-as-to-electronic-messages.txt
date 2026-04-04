@@ -1,0 +1,3 @@
+The Bharatiya Sakshya Adhiniyam, 2023
+90. Presumption as to electronic messages.
+The Court may presume that an electronic message, forwarded by the originator through an electronic mail server to the addressee to whom the message purports to be addressed corresponds with the message as fed into his computer for transmission; but the Court shall not make any presumption as to the person by whom such message was sent.
